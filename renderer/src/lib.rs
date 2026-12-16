@@ -265,7 +265,7 @@ struct WorkerPoolState {
 }
 
 pub(crate) struct WorkerPool {
-    _threads: Vec<thread::JoinHandle<()>>,
+    threads: Vec<thread::JoinHandle<()>>,
     shared: Arc<WorkerPoolShared>,
     scope_lock: Mutex<()>,
 }
@@ -310,7 +310,7 @@ impl WorkerPool {
         }
 
         Self {
-            _threads: threads,
+            threads,
             shared,
             scope_lock: Mutex::new(()),
         }
@@ -327,6 +327,23 @@ impl WorkerPool {
             .scope_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        self.run_scope(f)
+    }
+
+    // A render task may already be inside this pool's scope. Never wait for
+    // that same scope to finish when scheduling optional nested work.
+    fn try_scope<'env>(&self, f: impl for<'scope> FnOnce(&Scope<'scope, 'env>)) -> bool {
+        let Ok(_guard) = self.scope_lock.try_lock() else {
+            return false;
+        };
+        self.run_scope(f);
+        true
+    }
+
+    fn run_scope<'env, F, R>(&self, f: F) -> R
+    where
+        F: for<'scope> FnOnce(&Scope<'scope, 'env>) -> R,
+    {
         let scope = Scope {
             shared: Arc::clone(&self.shared),
             tasks: Mutex::new(Vec::new()),
