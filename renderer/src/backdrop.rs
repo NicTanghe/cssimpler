@@ -1,7 +1,8 @@
 use cssimpler_core::{CornerRadius, LayoutBox, LinearRgba};
 
 use super::shapes::{
-    clip_pixel_bounds, layout_clip, rounded_rect_coverage, transformed_rounded_rect_coverage,
+    clip_pixel_bounds, layout_clip, rounded_rect_coverage, rounded_rect_full_coverage_row_span,
+    transformed_rounded_rect_coverage,
 };
 use super::transform::{AffineTransform, ClipState, transform_layout_bounds};
 use super::{ClipRect, buffer_pixel_index, pack_linear_rgb, set_current_alpha_at, unpack_rgb};
@@ -37,8 +38,15 @@ pub(crate) fn draw_backdrop_blur(
     };
 
     for y in y0..y1 {
+        let (full_start, full_end) =
+            rounded_rect_full_coverage_row_span(layout, radius, destination_bounds, y, x0, x1)
+                .unwrap_or((x0, x0));
         for x in x0..x1 {
-            let coverage = rounded_rect_coverage(layout, radius, destination_bounds, x, y);
+            let coverage = if (full_start..full_end).contains(&x) {
+                u8::MAX
+            } else {
+                rounded_rect_coverage(layout, radius, destination_bounds, x, y)
+            };
             if coverage == 0 {
                 continue;
             }
@@ -142,15 +150,19 @@ fn blurred_snapshot(
         return None;
     }
 
-    let mut pixels = Vec::with_capacity(snapshot_width.saturating_mul(snapshot_height));
-    for y in y0..y1 {
-        let row_start = y as usize * width;
-        for x in x0..x1 {
-            pixels.push(unpack_rgb(buffer[row_start + x as usize]).to_linear_rgba());
-        }
-    }
-
-    box_blur(&mut pixels, snapshot_width, snapshot_height, kernel_radius);
+    let mut pixels = vec![LinearRgba::TRANSPARENT; snapshot_width * snapshot_height];
+    box_blur(
+        &mut pixels,
+        snapshot_width,
+        snapshot_height,
+        kernel_radius,
+        |y, row| {
+            let start = (y0 as usize + y) * width + x0 as usize;
+            for (dst, &src) in row.iter_mut().zip(&buffer[start..start + snapshot_width]) {
+                *dst = unpack_rgb(src).to_linear_rgba();
+            }
+        },
+    );
     Some(BackdropSnapshot {
         origin_x: x0,
         origin_y: y0,
@@ -160,17 +172,56 @@ fn blurred_snapshot(
     })
 }
 
-fn box_blur(pixels: &mut [LinearRgba], width: usize, height: usize, radius: usize) {
-    if radius == 0 || width == 0 || height == 0 {
+fn box_blur(
+    pixels: &mut [LinearRgba],
+    width: usize,
+    height: usize,
+    radius: usize,
+    prepare_row: impl Fn(usize, &mut [LinearRgba]) + Sync,
+) {
+    if width == 0 || height == 0 || radius == 0 {
         return;
     }
 
-    let mut prefix = vec![LinearRgba::TRANSPARENT; width.max(height) + 1];
-    for row in pixels.chunks_exact_mut(width) {
-        blur_line(row, 1, radius, &mut prefix[..=width]);
+    // Keep small snapshots serial and limit scratch space for very wide images.
+    const MIN_PIXELS_PER_TASK: usize = 32 * 1024;
+    const MAX_PREFIX_PIXELS: usize = 8192; // 128 KiB across all horizontal tasks.
+    let tasks = (pixels.len() / MIN_PIXELS_PER_TASK)
+        .min(MAX_PREFIX_PIXELS / (width + 1))
+        .min(height)
+        .min(4);
+    let tasks = if tasks > 1 {
+        tasks.min(super::global_worker_pool().threads.len() + 1)
+    } else {
+        1
+    };
+    let mut scratch = vec![LinearRgba::TRANSPARENT; ((width + 1) * tasks).max(height + 1)];
+    let rows = height.div_ceil(tasks);
+    let horizontal = |first: usize, band: &mut [LinearRgba], prefix: &mut [LinearRgba]| {
+        for (offset, row) in band.chunks_exact_mut(width).enumerate() {
+            prepare_row(first + offset, row);
+            blur_line(row, 1, radius, prefix);
+        }
+    };
+
+    let parallel = tasks > 1
+        && super::global_worker_pool().try_scope(|scope| {
+            for (i, (band, prefix)) in pixels
+                .chunks_mut(rows * width)
+                .zip(scratch.chunks_exact_mut(width + 1))
+                .enumerate()
+            {
+                let horizontal = &horizontal;
+                scope.spawn(move || horizontal(i * rows, band, prefix));
+            }
+        });
+    if !parallel {
+        horizontal(0, pixels, &mut scratch[..=width]);
     }
+
+    // Columns depend on all row bands. Reuse the first prefix after the join.
     for x in 0..width {
-        blur_line(&mut pixels[x..], width, radius, &mut prefix[..=height]);
+        blur_line(&mut pixels[x..], width, radius, &mut scratch[..=height]);
     }
 }
 
@@ -242,6 +293,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uneven_row_bands_match_serial_blur_even_inside_a_render_task() {
+        let (width, height, radius) = (503, 271, 17);
+        let prepare = |y: usize, row: &mut [LinearRgba]| {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                pixel.r = (x % 37) as f32 / 37.0;
+                pixel.g = (y % 29) as f32 / 29.0;
+                pixel.b = ((x + y) % 17) as f32 / 17.0;
+                pixel.a = 1.0;
+            }
+        };
+        let mut expected = vec![LinearRgba::TRANSPARENT; width * height];
+        let mut prefix = vec![LinearRgba::TRANSPARENT; width + 1];
+        for (y, row) in expected.chunks_exact_mut(width).enumerate() {
+            prepare(y, row);
+            blur_line(row, 1, radius, &mut prefix);
+        }
+        for x in 0..width {
+            blur_line(&mut expected[x..], width, radius, &mut prefix[..=height]);
+        }
+
+        let check = || {
+            let mut actual = vec![LinearRgba::TRANSPARENT; width * height];
+            box_blur(&mut actual, width, height, radius, prepare);
+            assert!(actual == expected);
+        };
+        check();
+        super::super::global_worker_pool().scope(|scope| scope.spawn(check));
+    }
+
+    #[test]
     fn box_blur_clips_each_axis_and_preserves_channel_order() {
         let pixel = |v: f32| LinearRgba {
             r: v,
@@ -251,14 +332,14 @@ mod tests {
         };
         let source = [0.0, 0.25, 0.5, 0.5, 0.75, 1.0].map(pixel);
         let mut pixels = source;
-        box_blur(&mut pixels, 3, 2, 0);
+        box_blur(&mut pixels, 3, 2, 0, |_, _| {});
         assert_eq!(pixels, source);
 
-        box_blur(&mut pixels, 3, 2, 1);
+        box_blur(&mut pixels, 3, 2, 1, |_, _| {});
         assert_eq!(pixels, [0.375, 0.5, 0.625, 0.375, 0.5, 0.625].map(pixel));
 
         let mut column = source;
-        box_blur(&mut column, 1, 6, 8);
+        box_blur(&mut column, 1, 6, 8, |_, _| {});
         assert_eq!(column, [pixel(0.5); 6]);
     }
 }
