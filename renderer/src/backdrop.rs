@@ -150,84 +150,58 @@ fn blurred_snapshot(
         }
     }
 
+    box_blur(&mut pixels, snapshot_width, snapshot_height, kernel_radius);
     Some(BackdropSnapshot {
         origin_x: x0,
         origin_y: y0,
         width: snapshot_width,
         height: snapshot_height,
-        pixels: box_blur(&pixels, snapshot_width, snapshot_height, kernel_radius),
+        pixels,
     })
 }
 
-fn box_blur(source: &[LinearRgba], width: usize, height: usize, radius: usize) -> Vec<LinearRgba> {
+fn box_blur(pixels: &mut [LinearRgba], width: usize, height: usize, radius: usize) {
     if radius == 0 || width == 0 || height == 0 {
-        return source.to_vec();
+        return;
     }
 
-    let mut horizontal = vec![LinearRgba::TRANSPARENT; width.saturating_mul(height)];
-    let mut prefix_r = vec![0.0; width + 1];
-    let mut prefix_g = vec![0.0; width + 1];
-    let mut prefix_b = vec![0.0; width + 1];
-    let mut prefix_a = vec![0.0; width + 1];
-
-    for y in 0..height {
-        prefix_r.fill(0.0);
-        prefix_g.fill(0.0);
-        prefix_b.fill(0.0);
-        prefix_a.fill(0.0);
-        let row_start = y * width;
-        for x in 0..width {
-            let pixel = source[row_start + x];
-            prefix_r[x + 1] = prefix_r[x] + pixel.r;
-            prefix_g[x + 1] = prefix_g[x] + pixel.g;
-            prefix_b[x + 1] = prefix_b[x] + pixel.b;
-            prefix_a[x + 1] = prefix_a[x] + pixel.a;
-        }
-        for x in 0..width {
-            let x0 = x.saturating_sub(radius);
-            let x1 = (x + radius + 1).min(width);
-            let count = (x1 - x0) as f32;
-            horizontal[row_start + x] = LinearRgba {
-                r: (prefix_r[x1] - prefix_r[x0]) / count,
-                g: (prefix_g[x1] - prefix_g[x0]) / count,
-                b: (prefix_b[x1] - prefix_b[x0]) / count,
-                a: (prefix_a[x1] - prefix_a[x0]) / count,
-            };
-        }
+    let mut prefix = vec![LinearRgba::TRANSPARENT; width.max(height) + 1];
+    for row in pixels.chunks_exact_mut(width) {
+        blur_line(row, 1, radius, &mut prefix[..=width]);
     }
-
-    let mut vertical = vec![LinearRgba::TRANSPARENT; width.saturating_mul(height)];
-    let mut prefix_r = vec![0.0; height + 1];
-    let mut prefix_g = vec![0.0; height + 1];
-    let mut prefix_b = vec![0.0; height + 1];
-    let mut prefix_a = vec![0.0; height + 1];
-
     for x in 0..width {
-        prefix_r.fill(0.0);
-        prefix_g.fill(0.0);
-        prefix_b.fill(0.0);
-        prefix_a.fill(0.0);
-        for y in 0..height {
-            let pixel = horizontal[y * width + x];
-            prefix_r[y + 1] = prefix_r[y] + pixel.r;
-            prefix_g[y + 1] = prefix_g[y] + pixel.g;
-            prefix_b[y + 1] = prefix_b[y] + pixel.b;
-            prefix_a[y + 1] = prefix_a[y] + pixel.a;
-        }
-        for y in 0..height {
-            let y0 = y.saturating_sub(radius);
-            let y1 = (y + radius + 1).min(height);
-            let count = (y1 - y0) as f32;
-            vertical[y * width + x] = LinearRgba {
-                r: (prefix_r[y1] - prefix_r[y0]) / count,
-                g: (prefix_g[y1] - prefix_g[y0]) / count,
-                b: (prefix_b[y1] - prefix_b[y0]) / count,
-                a: (prefix_a[y1] - prefix_a[y0]) / count,
-            };
-        }
+        blur_line(&mut pixels[x..], width, radius, &mut prefix[..=height]);
+    }
+}
+
+fn blur_line(pixels: &mut [LinearRgba], stride: usize, radius: usize, prefix: &mut [LinearRgba]) {
+    // Capture the whole line before overwriting it. Only prefix[0] survives between lines.
+    let len = prefix.len() - 1;
+    for i in 0..len {
+        let sum = prefix[i];
+        let pixel = pixels[i * stride];
+        prefix[i + 1] = LinearRgba {
+            r: sum.r + pixel.r,
+            g: sum.g + pixel.g,
+            b: sum.b + pixel.b,
+            a: sum.a + pixel.a,
+        };
     }
 
-    vertical
+    let radius = radius.min(len);
+    for i in 0..len {
+        let start = i.saturating_sub(radius);
+        let end = (i + radius + 1).min(len);
+        let count = (end - start) as f32;
+        let lo = prefix[start];
+        let hi = prefix[end];
+        pixels[i * stride] = LinearRgba {
+            r: (hi.r - lo.r) / count,
+            g: (hi.g - lo.g) / count,
+            b: (hi.b - lo.b) / count,
+            a: (hi.a - lo.a) / count,
+        };
+    }
 }
 
 fn blend_backdrop_pixel(
@@ -261,4 +235,30 @@ fn blend_backdrop_pixel(
         a: 1.0,
     });
     set_current_alpha_at(index, u8::MAX);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_blur_clips_each_axis_and_preserves_channel_order() {
+        let pixel = |v: f32| LinearRgba {
+            r: v,
+            g: 1.0 - v,
+            b: v * 0.5,
+            a: 0.75,
+        };
+        let source = [0.0, 0.25, 0.5, 0.5, 0.75, 1.0].map(pixel);
+        let mut pixels = source;
+        box_blur(&mut pixels, 3, 2, 0);
+        assert_eq!(pixels, source);
+
+        box_blur(&mut pixels, 3, 2, 1);
+        assert_eq!(pixels, [0.375, 0.5, 0.625, 0.375, 0.5, 0.625].map(pixel));
+
+        let mut column = source;
+        box_blur(&mut column, 1, 6, 8);
+        assert_eq!(column, [pixel(0.5); 6]);
+    }
 }
